@@ -306,18 +306,20 @@ class DeviceClient(object):
             except asyncio.CancelledError:
                 _LOGGER.debug(f"{self._TAG}:Receive task cancelled")
                 raise
-            except (
-                BrokenPipeError,
-                ConnectionResetError,
-                asyncio.IncompleteReadError,
-            ) as e:
+            except (OSError, asyncio.IncompleteReadError) as e:
+                # OSError covers a read timeout (TimeoutError, ETIMEDOUT) as
+                # well as ConnectionResetError and BrokenPipeError.
                 _LOGGER.error(f"{self._TAG}:read status error {e}")
-                asyncio.get_running_loop().call_soon(
-                    lambda: asyncio.create_task(self.reset())
-                )
+                self._reset_soon()
                 return
             except Exception as e:
                 _LOGGER.error(f"{self._TAG}:recv error: {e}")
+                if self.reader is None or self.reader.exception() is not None:
+                    # A failed stream raises its stored error on every read
+                    # without yielding, so reading on would block the event
+                    # loop forever. Reconnect instead.
+                    self._reset_soon()
+                    return
                 continue
 
             response = DeviceResponse.from_json(json_data)
@@ -335,6 +337,16 @@ class DeviceClient(object):
                     if effect_name is not None:
                         self.status.effect = effect_name
                     self._notify_status_update()
+
+    def _reset_soon(self) -> None:
+        """Reset the connection from a new task.
+
+        reset() cancels and awaits the receive task, so the receive task
+        cannot await it itself.
+        """
+        asyncio.get_running_loop().call_soon(
+            lambda: asyncio.create_task(self.reset())
+        )
 
     def _get_effect_name_by_unique_id(self, effect_unique_id: str | None) -> str | None:
         """Get effect display name by primitive effect id."""
