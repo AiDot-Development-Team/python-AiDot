@@ -385,20 +385,26 @@ class AidotClient:
         self,
         device_id: str,
         primitive: FavoriteEffectPrimitive,
+        params: list[dict[str, Any]] | None = None,
+        script: str | None = None,
     ) -> dict[str, Any]:
-        """Execute diff command."""
-        # effect_params = await self.async_get_effect_mode_params(device_id, primitive)
+        """Execute diff command (run an effect).
+
+        `params` (e.g. a changed `cpt` palette, in the shape effectModeParams returns) and `script`
+        (Lua source the device runs instead of the effect's own) are optional and sent as given.
+        """
+        run: dict[str, Any] = {"sessionId": random.randint(1, 2_147_483_647)}
+        if params is not None:
+            run["params"] = params
+        if script is not None:
+            run["script"] = script
+            run["scriptLength"] = len(script)
         data = [
             {
                 "devId": device_id,
                 "effectUniqueID": primitive.primitiveEffectId,
                 "action": "runLScript",
-                "in": [
-                    {
-                        "sessionId": random.randint(1, 2_147_483_647),
-                        # "params": effect_params["params"],
-                    }
-                ],
+                "in": [run],
             }
         ]
         return await self.async_session_post("/devices/execute/diffCommand", data)
