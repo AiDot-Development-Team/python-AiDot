@@ -159,6 +159,7 @@ class DeviceClient(object):
         client: "AidotClient",
     ) -> None:
         self.ping_count = 0
+        self._pending_replies: dict[str, asyncio.Future] = {}
         self.status = DeviceStatusData()
         self.info = DeviceInformation(device)
         self.client = client
@@ -317,9 +318,15 @@ class DeviceClient(object):
                 )
                 return
             except Exception as e:
-                _LOGGER.error(f"{self._TAG}:recv error: {e}")
-                continue
+                # A body that can't be decrypted means the stream can no longer be trusted (seen as "Invalid
+                # padding bytes": after it, no further reply was ever read). Reconnect, as for read errors.
+                _LOGGER.error(f"{self._TAG}:recv error: {e}; reconnecting")
+                asyncio.get_running_loop().call_soon(
+                    lambda: asyncio.create_task(self.reset())
+                )
+                return
 
+            self._handle_reply(json_data)
             response = DeviceResponse.from_json(json_data)
             if response.service == "test":
                 continue
@@ -335,6 +342,14 @@ class DeviceClient(object):
                     if effect_name is not None:
                         self.status.effect = effect_name
                     self._notify_status_update()
+
+    def _handle_reply(self, json_data: Any) -> None:
+        """Hand a reply to the caller waiting for its seq (see async_send_device_action)."""
+        if not isinstance(json_data, dict) or json_data.get("seq") is None:
+            return
+        future = self._pending_replies.pop(str(json_data["seq"]), None)
+        if future is not None and not future.done():
+            future.set_result(json_data)
 
     def _get_effect_name_by_unique_id(self, effect_unique_id: str | None) -> str | None:
         """Get effect display name by primitive effect id."""
@@ -414,6 +429,60 @@ class DeviceClient(object):
         except Exception as e:
             _LOGGER.error(f"{self._TAG}:send action error {e}")
 
+    async def async_send_device_action(
+        self, action: str, args: Any, timeout: float = 2.0
+    ) -> dict[str, Any]:
+        """Send a device action (devActionReq) and return the light's reply (devActionResp).
+
+        The reply's ack code is 200 when the light accepted the action and -1 when it refused it.
+        Raises ConnectionError when the device isn't connected, and asyncio.TimeoutError when no
+        reply arrives within `timeout` seconds. The request carries the device password, so it is
+        not logged.
+        """
+        if not self._connect_and_login or self.writer is None:
+            raise ConnectionError("Device offline")
+        self.seq_num += 1
+        seq = "ha93" + str(self.seq_num).zfill(5)
+        request = DeviceActionRequest.from_params(
+            method="devActionReq",
+            user_id=self.user_id,
+            device_id=self.device_id,
+            password=self.password,
+            ascNumber=self.ascNumber,
+            attr={},
+            seq=seq,
+            simpleVersion=self._simpleVersion,
+        ).to_dict()
+        payload = request["payload"]
+        payload.pop("attr", None)
+        payload["action"] = action
+        payload["in"] = args
+        future = asyncio.get_running_loop().create_future()
+        self._pending_replies[seq] = future
+        try:
+            self.writer.write(self.get_send_packet(json.dumps(request).encode(), 1))
+            await self.writer.drain()
+            return await asyncio.wait_for(future, timeout)
+        finally:
+            self._pending_replies.pop(seq, None)
+
+    async def async_color_config(
+        self,
+        indexes: list[int],
+        rgb: tuple[int, int, int] | None = None,
+        cct: int | None = None,
+        on: bool = True,
+        timeout: float = 2.0,
+    ) -> dict[str, Any]:
+        """Paint pixels (bulbs) of an RGBIC light, as the AiDot app's paint screen does.
+
+        Sends the `colorConfig` action. Pixel indexes run from 0 to the device's
+        `stripAdjustCount` minus 1. Returns the light's reply (see async_send_device_action).
+        """
+        return await self.async_send_device_action(
+            "colorConfig", build_color_config(indexes, rgb=rgb, cct=cct, on=on), timeout
+        )
+
     async def send_ping_action(self) -> int:
         if self._is_close:
             return -1
@@ -484,3 +553,31 @@ class DeviceClient(object):
         loop = asyncio.get_running_loop()
         self._reconnect_handle = loop.call_later(60, self._schedule_reconnect)
         self._login_task = asyncio.create_task(self.async_login())
+
+
+def build_color_config(
+    indexes: list[int],
+    rgb: tuple[int, int, int] | None = None,
+    cct: int | None = None,
+    on: bool = True,
+) -> str:
+    """The `colorConfig` argument: a hex string, one head and then one byte per pixel index.
+
+    Head: RRGGBB + "0000" for a color, "000000" + the Kelvin value (4 hex digits) for white,
+    or "0000000000" for off. A lone "ff" in place of the indexes means "all pixels" to the app,
+    but some lights (Linkind HT4) acknowledge it and ignore it, so a lone 255 is repeated.
+    """
+    if not on:
+        head = "0000000000"
+    elif cct is not None:
+        head = "000000" + f"{int(cct):04x}"
+    elif rgb is not None:
+        head = "".join(f"{max(0, min(255, int(c))):02x}" for c in rgb) + "0000"
+    else:
+        raise ValueError("give rgb, cct or on=False")
+    indexes = list(indexes)
+    if not indexes or any(not 0 <= i <= 255 for i in indexes):
+        raise ValueError("indexes must be 1 or more values from 0 to 255")
+    if indexes == [255]:
+        indexes = [255, 255]
+    return head + "".join(f"{i:02x}" for i in indexes)
