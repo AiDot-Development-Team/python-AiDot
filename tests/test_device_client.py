@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+import unittest.mock
 from unittest.mock import AsyncMock, patch
 
 from aidot.const import (
@@ -59,6 +60,23 @@ class AsyncDeviceClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(device_client._ip_address)
         mock_login.assert_not_awaited()
+
+    async def test_send_action_keeps_the_password_out_of_the_log(self) -> None:
+        """The action carries the device password, so its log line must not."""
+        device = self._create_device("not-an-ip")
+        device[CONF_PASSWORD] = "secret-device-password"
+        device_client = DeviceClient(device, {CONF_ID: "user-id"}, None)
+        device_client.writer = unittest.mock.MagicMock(drain=AsyncMock())
+        device_client.seq_num = 0  # set by a login, which this test skips
+        device_client.ascNumber = 1
+
+        with self.assertLogs("aidot.device_client", level="DEBUG") as logs:
+            await device_client.send_action({"OnOff": 0}, "setDevAttrReq")
+
+        self.assertTrue(logs.records)
+        self.assertTrue(all(record.levelname == "DEBUG" for record in logs.records))
+        self.assertNotIn("secret-device-password", "\n".join(logs.output))
+        device_client.writer.write.assert_called_once()
 
 
 if __name__ == "__main__":
