@@ -52,8 +52,10 @@ from .const import (
     CONF_TYPE,
     CONF_AES_KEY,
     CONF_FIRMWARE_VERSION,
+    CONF_DATA,
     CONF_PRIMITIVE,
     DEFAULT_EFFECT_SOURCE,
+    HIDDEN_DIY_LIBRARY_IDS,
     EFFECT_SOURCE_MANUAL,
     EFFECT_SOURCE_RECOMMENDED,
 )
@@ -307,7 +309,13 @@ class AidotClient:
         """Get favorite list."""
         params = f"/devices/{device[CONF_ID]}/v4.0/favoriteEffectMode"
         resp = await self.async_session_get(params)
-        return EffectResp.from_json(resp).primitive
+        effects = [
+            effect
+            for effect in EffectResp.from_json(resp).get_effects()
+            if effect.libraryId not in HIDDEN_DIY_LIBRARY_IDS
+        ]
+        # App 的 DIY 列表默认按创建时间降序，最新的排前面
+        return sorted(effects, key=lambda effect: effect.createTime or 0, reverse=True)
 
     async def async_get_fav_presets(
         self, device: dict[str, Any]
@@ -319,7 +327,7 @@ class AidotClient:
             f"/devices/{device[CONF_ID]}/v4.0/favoriteEffectMode?libraryId=aidot.preset"
         )
         resp = await self.async_session_get(params)
-        return EffectResp.from_json(resp).primitive
+        return EffectResp.from_json(resp).get_effects()
 
     async def async_get_presets(
         self, device: dict[str, Any]
@@ -330,15 +338,43 @@ class AidotClient:
         params = (
             f"/models/{device[CONF_MODEL_ID]}/v3.0/effectModes?libraryId=aidot.preset"
         )
-        properties = device.get(CONF_PROPERTIES, {})
-        light_script_flags = properties.get(CONF_LIGHT_SCRIPT_FLAGS)
+        # 与 App 一致：固件版本有值就带，lightScriptFlags 有值才带，两者互不依赖
+        firmware_version = device.get(CONF_FIRMWARE_VERSION)
+        if firmware_version:
+            params = f"{params}&version={firmware_version}"
+        light_script_flags = device.get(CONF_PROPERTIES, {}).get(
+            CONF_LIGHT_SCRIPT_FLAGS
+        )
         if light_script_flags:
-            params = (
-                f"{params}&version={device[CONF_FIRMWARE_VERSION]}"
-                f"&lightScriptFlags={light_script_flags}"
-            )
+            params = f"{params}&lightScriptFlags={light_script_flags}"
         resp = await self.async_session_get(params)
-        return EffectResp.from_json(resp).primitive
+        return self._sort_effects_by_category(EffectResp.from_json(resp).get_effects())
+
+    @staticmethod
+    def _sort_effects_by_category(
+        effects: list[FavoriteEffectPrimitive],
+    ) -> list[FavoriteEffectPrimitive]:
+        """Order presets like the app: by category sort, keep cloud order inside.
+
+        The app groups presets by categoryId, then orders the groups by the
+        categorySort of their first preset. Presets without a category sort last.
+        """
+        group_index: dict[Any, int] = {}
+        group_sort: dict[Any, Any] = {}
+        for effect in effects:
+            if effect.categoryId not in group_index:
+                group_index[effect.categoryId] = len(group_index)
+                group_sort[effect.categoryId] = effect.categorySort
+
+        def sort_key(effect: FavoriteEffectPrimitive) -> tuple[bool, int, int]:
+            category_sort = group_sort[effect.categoryId]
+            return (
+                category_sort is None,
+                category_sort or 0,
+                group_index[effect.categoryId],
+            )
+
+        return sorted(effects, key=sort_key)
 
     async def async_get_effect_mode_params(
         self,
@@ -380,6 +416,24 @@ class AidotClient:
         effect_params = effect_primitives[0]
         self._effect_mode_params_cache[cache_key] = effect_params
         return effect_params
+
+    async def async_get_legacy_effect_params(
+        self, device_id: str, effect: FavoriteEffectPrimitive
+    ) -> dict[str, Any]:
+        """Get params of a legacy effect, the first item of the response data."""
+        cache_key = (device_id, f"legacy:{effect.legacyId}", "aidot.preset", False)
+        if cache_key in self._effect_mode_params_cache:
+            return self._effect_mode_params_cache[cache_key]
+        params = (
+            f"/devices/{device_id}/v3.0/effectModeParams"
+            f"?ids={effect.legacyId}&isOldParams=False&libraryId=aidot.preset"
+        )
+        resp = await self.async_session_get(params)
+        items = resp.get(CONF_DATA) or []
+        if not items:
+            raise ValueError(f"Legacy effect params response has no data: {effect.name}")
+        self._effect_mode_params_cache[cache_key] = items[0]
+        return items[0]
 
     async def async_execute_diff_command(
         self,
@@ -443,10 +497,30 @@ class AidotClient:
             item for item in preset_list if item.primitiveEffectId not in fav_preset_ids
         ]
 
+        # 旧格式灯效会在 diy、收藏、预设库的响应里重复出现，按 legacyId 只保留第一份
+        seen_legacy_ids: set[Any] = set()
+        diy_list = self._drop_seen_legacy_effects(diy_list, seen_legacy_ids)
+        fav_preset = self._drop_seen_legacy_effects(fav_preset, seen_legacy_ids)
+        preset_list = self._drop_seen_legacy_effects(preset_list, seen_legacy_ids)
+
         device[CONF_DIYS] = diy_list
         device[CONF_FAV_PRESETS] = fav_preset
         device[CONF_PRESETS] = preset_list
         return self.get_filtered_effects(device)
+
+    @staticmethod
+    def _drop_seen_legacy_effects(
+        effects: list[FavoriteEffectPrimitive], seen_legacy_ids: set[Any]
+    ) -> list[FavoriteEffectPrimitive]:
+        """Drop legacy effects already seen in an earlier list and record new ones."""
+        result: list[FavoriteEffectPrimitive] = []
+        for effect in effects:
+            if effect.legacyId is not None:
+                if effect.legacyId in seen_legacy_ids:
+                    continue
+                seen_legacy_ids.add(effect.legacyId)
+            result.append(effect)
+        return result
 
     def get_filtered_effects(
         self, device: dict[str, Any]

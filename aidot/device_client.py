@@ -1,28 +1,24 @@
 """The aidot integration."""
 
+import asyncio
 import ctypes
+import json
+import logging
 import socket
 import struct
 import time
-import json
-import asyncio
-import logging
 from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any
 
-from .aes_utils import aes_encrypt, aes_decrypt_to_json
-from .models.device_client_model import (
-    PingRequest,
-    LoginRequest,
-    LoginPayload,
-    DeviceResponse,
-    DeviceAttr,
-    DeviceActionRequest,
-)
+from .aes_utils import aes_decrypt_to_json, aes_encrypt
 from .const import (
     CONF_AES_KEY,
     CONF_CCT,
+    CONF_DEV_ACTION_REQ,
+    CONF_DIMMING,
+    CONF_EFFECT_MODE,
     CONF_EFFECTS,
+    CONF_GET_DEV_ATTR_REQ,
     CONF_HARDWARE_VERSION,
     CONF_ID,
     CONF_IDENTITY,
@@ -32,18 +28,29 @@ from .const import (
     CONF_MODEL_ID,
     CONF_NAME,
     CONF_ON_OFF,
-    CONF_DIMMING,
     CONF_PASSWORD,
+    CONF_PRESET_EFFECT,
+    CONF_PRESET_TYPE,
+    CONF_PRESET_VALUE,
     CONF_PRESETS,
+    CONF_PRIMARY_KEY,
     CONF_PRODUCT,
     CONF_PROPERTIES,
     CONF_RGBW,
     CONF_SERVICE_MODULES,
-    CONF_GET_DEV_ATTR_REQ,
     CONF_SET_DEV_ATTR_REQ,
+    PRESET_TYPE_HEX,
     Identity,
-    CONF_EFFECT_MODE,
 )
+from .models.device_client_model import (
+    DeviceActionRequest,
+    DeviceAttr,
+    DeviceResponse,
+    LoginPayload,
+    LoginRequest,
+    PingRequest,
+)
+from .models.device_model import FavoriteEffectPrimitive
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -329,12 +336,21 @@ class DeviceClient(object):
                     self.ascNumber = response.payload.ascNumber
                 if response.payload.attr:
                     self.status.update(response.payload.attr)
-                    effect_name = self._get_effect_name_by_unique_id(
-                        response.payload.attr.effectUniqueID
-                    )
-                    if effect_name is not None:
-                        self.status.effect = effect_name
+                    self._update_effect_status(response.payload.attr)
                     self._notify_status_update()
+
+    def _update_effect_status(self, attr: DeviceAttr) -> None:
+        """Update the current effect from primitive or legacy status fields."""
+        if attr.effectUniqueID:
+            self.status.effect = (
+                self._get_effect_name_by_unique_id(attr.effectUniqueID) or ""
+            )
+            return
+        if attr.EffectMode is not None:
+            self.status.effect = self._get_effect_name_by_legacy_id(attr.EffectMode) or ""
+            return
+        if attr.effectUniqueID == "":
+            self.status.effect = ""
 
     def _get_effect_name_by_unique_id(self, effect_unique_id: str | None) -> str | None:
         """Get effect display name by primitive effect id."""
@@ -346,6 +362,14 @@ class DeviceClient(object):
                 effect.primitiveEffectId == effect_unique_id
                 or effect.favoriteId == effect_unique_id
             ):
+                return effect_name
+        return None
+
+    def _get_effect_name_by_legacy_id(self, effect_mode: str | int) -> str | None:
+        """Get effect display name by legacy EffectMode id."""
+        effect_mode_str = str(effect_mode)
+        for effect_name, effect in self.info.presets.items():
+            if effect.legacyId is not None and str(effect.legacyId) == effect_mode_str:
                 return effect_name
         return None
 
@@ -380,6 +404,9 @@ class DeviceClient(object):
         effect_item = self.info.presets.get(effect)
         if effect_item is None:
             raise ValueError(f"Unknown effect: {effect}")
+        if effect_item.legacyId is not None:
+            await self._async_set_legacy_effect(effect_item)
+            return
         if effect_item.primitiveEffectId is None:
             raise ValueError(f"Effect has no primitiveEffectId: {effect}")
 
@@ -387,10 +414,62 @@ class DeviceClient(object):
             device_id=self.device_id, primitive=effect_item
         )
 
+    async def _async_set_legacy_effect(
+        self, effect_item: FavoriteEffectPrimitive
+    ) -> None:
+        """Run a legacy effect over the LAN TCP channel, same as the app."""
+        params = await self.client.async_get_legacy_effect_params(
+            self.device_id, effect_item
+        )
+        primary_key = (
+            {CONF_PRIMARY_KEY: effect_item.primaryKey}
+            if effect_item.primaryKey is not None
+            else {}
+        )
+        value = params.get("value")
+        if isinstance(value, str) and value:
+            # 十六进制脚本：通过属性下发
+            await self.send_dev_attr(
+                {
+                    CONF_PRESET_TYPE: PRESET_TYPE_HEX,
+                    CONF_PRESET_VALUE: value,
+                    CONF_EFFECT_MODE: effect_item.legacyId,
+                    **primary_key,
+                }
+            )
+            return
+        param_list = params.get("params") or []
+        if not param_list:
+            raise ValueError(f"Legacy effect has no params: {effect_item.name}")
+        if param_list[0].get("params"):
+            # JSON 参数：通过 presetEffect 动作下发，in 是以 "0" 为键的对象
+            if not self.status.on:
+                await self.send_dev_attr({CONF_ON_OFF: 1})
+            await self.send_dev_action(
+                CONF_PRESET_EFFECT, {"0": {**param_list[0], **primary_key}}
+            )
+            return
+        # 参数里没有具体步骤：只下发灯效 id，由设备内置的灯效运行
+        await self.send_dev_attr(
+            {CONF_EFFECT_MODE: effect_item.legacyId, **primary_key}
+        )
+
     async def async_set_cct(self, cct: int) -> None:
         await self.send_dev_attr({CONF_CCT: cct})
 
-    async def send_action(self, attr, method) -> None:
+    async def send_dev_action(self, action: str, in_args: dict[str, Any]) -> None:
+        """Send a devActionReq, the TCP counterpart of the app setEvents."""
+        if not self._connect_and_login:
+            raise ConnectionError("Device offline")
+        await self.send_action({}, CONF_DEV_ACTION_REQ, action=action, in_args=in_args)
+
+    async def send_action(
+        self,
+        attr,
+        method,
+        action: str | None = None,
+        in_args: dict[str, Any] | None = None,
+    ) -> None:
         self.seq_num += 1
         action_request = DeviceActionRequest.from_params(
             method=method,
@@ -403,10 +482,15 @@ class DeviceClient(object):
             simpleVersion=self._simpleVersion,
         )
 
-        action = action_request.to_dict()
-        _LOGGER.warning(f"{self.device_id} send_action {action}")
+        request = action_request.to_dict()
+        if action is not None:
+            # devActionReq 的 payload 用 action 和 in，不带 attr
+            request["payload"].pop("attr", None)
+            request["payload"]["action"] = action
+            request["payload"]["in"] = in_args
+        _LOGGER.warning(f"{self.device_id} send_action {request}")
         try:
-            self.writer.write(self.get_send_packet(json.dumps(action).encode(), 1))
+            self.writer.write(self.get_send_packet(json.dumps(request).encode(), 1))
             await self.writer.drain()
         except (BrokenPipeError, ConnectionResetError) as e:
             _LOGGER.error(f"{self._TAG}:send action error {e}")

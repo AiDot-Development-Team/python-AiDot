@@ -212,6 +212,13 @@ CONF_ACK = "ack"
 CONF_IS_OWNER = "isOwner"
 CONF_GET_DEV_ATTR_REQ = "getDevAttrReq"
 CONF_SET_DEV_ATTR_REQ = "setDevAttrReq"
+CONF_DEV_ACTION_REQ = "devActionReq"
+CONF_PRESET_EFFECT = "presetEffect"
+CONF_PRESET_TYPE = "presetType"
+CONF_PRESET_VALUE = "presetValue"
+CONF_PRIMARY_KEY = "primaryKey"
+# presetType 为 2 表示 presetValue 是十六进制的灯效脚本
+PRESET_TYPE_HEX = 2
 CONF_DIYS = "diys"
 CONF_PRESETS = "presets"
 CONF_FAV_PRESETS = "favoritePresets"
@@ -225,6 +232,9 @@ DEFAULT_EFFECT_SOURCE = EFFECT_SOURCE_ALL
 CONF_VERSION = "version"
 CONF_LIGHT_SCRIPT_FLAGS = "lightScriptFlags"
 CONF_PRIMITIVE = "primitive"
+CONF_DATA = "data"
+# App 不在“我的 DIY”里显示的灯效库（动图、文字），HA 保持一致
+HIDDEN_DIY_LIBRARY_IDS = ("aidot.diy.gif", "aidot.diy.word")
 
 
 class Identity(StrEnum):
