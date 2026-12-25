@@ -89,7 +89,7 @@ class AidotClient:
         options: dict[str, Any] | None = None,
         effect_source: str = DEFAULT_EFFECT_SOURCE,
     ) -> None:
-        _LOGGER.info("Client Version: v0.3.59")
+        _LOGGER.info("Client Version: v0.3.60")
         self.session = session
         self.options = options.copy() if options is not None else {}
         self.effect_source = self.options.get(CONF_EFFECT_SOURCE, effect_source)
