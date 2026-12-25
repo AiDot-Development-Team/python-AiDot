@@ -113,10 +113,35 @@ class FavoriteEffectPrimitive:
     sharedTime: int = None
     shareId: str = None
     isOldParams: bool = False
+    # 旧格式灯效只有数字 id，没有 primitiveEffectId，来自响应的 data 字段
+    legacyId: Any = None
+    # 旧格式灯效下发时需要带上的云端主键
+    primaryKey: str = None
+    # 预设库的分类信息，新旧格式的条目都带这些字段
+    categoryId: Any = None
+    categoryName: str = None
+    categorySort: int = None
+    sort: int = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
         return asdict(self)
+
+    @classmethod
+    def from_legacy(cls, item: dict[str, Any]) -> "FavoriteEffectPrimitive":
+        """Create an effect from a legacy item of the response data field."""
+        return cls(
+            name=item.get("name"),
+            icon=item.get("icon"),
+            tag=item.get("tag") or None,
+            createTime=item.get("createTime"),
+            legacyId=item["id"],
+            primaryKey=item.get("primaryKey"),
+            categoryId=item.get("categoryId"),
+            categoryName=item.get("categoryName"),
+            categorySort=item.get("categorySort"),
+            sort=item.get("sort"),
+        )
 
 
 @dataclass
@@ -136,6 +161,15 @@ class FavoriteEffectMode:
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
         return asdict(self)
+
+    def get_effects(self) -> list[FavoriteEffectPrimitive]:
+        """Return primitive effects followed by legacy effects."""
+        legacy = [
+            FavoriteEffectPrimitive.from_legacy(item)
+            for item in self.data or []
+            if isinstance(item, dict) and item.get("id") is not None
+        ]
+        return [*(self.primitive or []), *legacy]
 
 
 EffectResp = FavoriteEffectMode
