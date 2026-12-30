@@ -1,8 +1,11 @@
 """Tests for the AiDot client."""
 
+import hashlib
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 
@@ -151,6 +154,37 @@ class AidotClientTest(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(aiohttp.ClientConnectionError):
             await client.async_post_login()
+
+    async def test_login_sends_own_terminal_id(self) -> None:
+        """A terminal id passed by the caller replaces the shared one."""
+        session = FakeSession({CONF_ACCESS_TOKEN: "access"})
+        client = AidotClient(
+            session=session,
+            username="user@example.com",
+            password="password",
+            terminal_id="my-app",
+        )
+
+        await client.async_post_login()
+
+        self.assertEqual(session.post_calls[0][2]["terminalId"], "my-app")
+
+    async def test_login_uses_shared_terminal_id_by_default(self) -> None:
+        """Without a terminal id the login keeps using the one of the machine."""
+        session = FakeSession({CONF_ACCESS_TOKEN: "access"})
+        client = AidotClient(
+            session=session, username="user@example.com", password="password"
+        )
+
+        with TemporaryDirectory() as home:
+            Path(home, ".aidot_terminal_id").write_text("machine")
+            with patch("aidot.client.Path.home", return_value=Path(home)):
+                await client.async_post_login()
+
+        self.assertEqual(
+            session.post_calls[0][2]["terminalId"],
+            hashlib.md5(b"machine").hexdigest(),
+        )
 
     def test_recommended_effect_source_keeps_tagged_presets(self) -> None:
         """Recommended effect source keeps tagged presets except New."""
