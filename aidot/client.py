@@ -88,9 +88,11 @@ class AidotClient:
         token: dict | None = None,
         options: dict[str, Any] | None = None,
         effect_source: str = DEFAULT_EFFECT_SOURCE,
+        terminal_id: str | None = None,
     ) -> None:
         _LOGGER.info("Client Version: v0.3.60")
         self.session = session
+        self._terminal_id = terminal_id
         self.options = options.copy() if options is not None else {}
         self.effect_source = self.options.get(CONF_EFFECT_SOURCE, effect_source)
         self.username = username
@@ -137,6 +139,15 @@ class AidotClient:
         self.password = password
 
     async def get_terminal_id(self) -> str:
+        """Return the terminal id sent at login.
+
+        The cloud seems to keep one session per account and terminal. Apps that share a
+        machine and an account must pass their own terminal_id, or each login
+        ends the other app's session.
+        """
+        if self._terminal_id is not None:
+            return self._terminal_id
+
         file_path = Path.home() / ".aidot_terminal_id"
 
         def _read_or_create() -> str:
