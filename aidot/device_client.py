@@ -64,6 +64,8 @@ class DeviceStatusData:
     rgdb: int = 0xFF000000
     rgbw: tuple[int, int, int, int] = (255, 0, 0, 0)
     cct: int = 2700
+    # True when the light last reported white (CCT), False when it reported color
+    is_cct: bool = False
     dimming: int = 100
     effect: str = ""
 
@@ -93,6 +95,10 @@ class DeviceStatusData:
         if attr.CCT is not None:
             self.effect = ""
             self.cct = attr.CCT
+        # Some models send both values in a full status reply, which doesn't say
+        # which one is active. Only a report with one of them does.
+        if (attr.CCT is None) != (attr.RGBW is None):
+            self.is_cct = attr.CCT is not None
 
 
 class DeviceInformation:
