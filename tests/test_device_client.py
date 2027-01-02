@@ -14,7 +14,7 @@ from aidot.const import (
     CONF_PASSWORD,
     CONF_PROPERTIES,
 )
-from aidot.device_client import DeviceClient
+from aidot.device_client import DeviceClient, DeviceStatusData
 from aidot.models.device_client_model import DeviceAttr
 from aidot.models.device_model import FavoriteEffectPrimitive
 
@@ -30,6 +30,36 @@ class DeviceClientTest(unittest.TestCase):
         self.assertIsNone(DeviceClient._get_valid_ip(None))
         self.assertIsNone(DeviceClient._get_valid_ip("999.168.1.10"))
         self.assertIsNone(DeviceClient._get_valid_ip("not-an-ip"))
+
+
+class DeviceStatusDataTest(unittest.TestCase):
+    """Test how reported attributes update the status."""
+
+    def test_color_report_kind(self) -> None:
+        """The status keeps whether the light last reported white or color."""
+        status = DeviceStatusData()
+        self.assertFalse(status.is_cct)
+
+        status.update(DeviceAttr(OnOff=1, Dimming=100, CCT=3000))
+        self.assertTrue(status.is_cct)
+        self.assertEqual(status.cct, 3000)
+
+        status.update(DeviceAttr(Dimming=50))
+        self.assertTrue(status.is_cct)
+
+        status.update(DeviceAttr(RGBW=0x00FF3900))
+        self.assertFalse(status.is_cct)
+        self.assertEqual(status.rgbw, (0, 255, 57, 0))
+
+    def test_report_with_both_values_keeps_kind(self) -> None:
+        """A report with both values doesn't say which one is active."""
+        for attr, is_cct in ((DeviceAttr(CCT=3000), True), (DeviceAttr(RGBW=255), False)):
+            with self.subTest(is_cct=is_cct):
+                status = DeviceStatusData()
+                status.update(attr)
+                status.update(DeviceAttr(RGBW=0x00FF3900, CCT=4000))
+                self.assertEqual(status.is_cct, is_cct)
+                self.assertEqual(status.cct, 4000)
 
 
 class AsyncDeviceClientTest(unittest.IsolatedAsyncioTestCase):
